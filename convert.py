@@ -116,16 +116,36 @@ _DK = _KS[None, :] - _KS[:, None]
 _Z = np.where(_DK > 0, 2 * _DK, np.where(_DK < 0, -2 * _DK - 1, 0))
 TRANS_BITS = np.where(_Z <= 24, _Z + 1, 10_000_000).astype(np.int32)
 
+VID_SRC_W = 640
+VID_SRC_H = 480
 VID_W = 320
 VID_H = 240
 BAND_H = 16
 NBANDS = VID_H // BAND_H
-BAND_BYTES = VID_W * BAND_H * 2
-AUDIO_RATE = 22050
+BAND_PIX = VID_W * BAND_H
+RAW18_BYTES = (BAND_PIX * 3 * 3) // 4
+AUDIO_RATE = 44100
 SECTOR = 512
+G2MV_VERSION = 2
 
-BAYER_RB = np.tile(np.array([[0, 4], [6, 2]], dtype=np.int16) - 3, (VID_H // 2, VID_W // 2))
-BAYER_G = np.tile(np.array([[0, 2], [3, 1]], dtype=np.int16) - 1, (VID_H // 2, VID_W // 2))
+_BN8 = np.array([
+    [16,  7, 24,  8, 18,  5, 26, 10],
+    [32, 48, 40, 56, 34, 50, 42, 58],
+    [28, 12, 20,  3, 30, 14, 22,  1],
+    [44, 60, 36, 52, 46, 62, 38, 54],
+    [19,  4, 27, 11, 17,  6, 25,  9],
+    [35, 51, 43, 59, 33, 49, 41, 57],
+    [31, 15, 23,  0, 29, 13, 21,  2],
+    [47, 63, 39, 55, 45, 61, 37, 53],
+], dtype=np.float32)
+DITHER_63 = np.tile(0.5 + 0.85 * ((_BN8 + 0.5) / 64.0 - 0.5), (VID_H // 8, VID_W // 8)).astype(np.float32)
+
+_U8 = np.arange(256, dtype=np.float32) / 255.0
+SRGB_TO_LIN = np.where(_U8 <= 0.04045, _U8 / 12.92, ((_U8 + 0.055) / 1.055) ** 2.4).astype(np.float32)
+_LIN_GRID = np.arange(4097, dtype=np.float32) / 4096.0
+LIN_TO_SRGB63 = (
+    np.where(_LIN_GRID <= 0.0031308, _LIN_GRID * 12.92, 1.055 * (_LIN_GRID ** (1.0 / 2.4)) - 0.055) * 63.0
+).astype(np.float32)
 
 
 def find_ci_opt(folder: str, target: str):
@@ -864,9 +884,9 @@ def _encode_sample_worker(args):
     return idx, len(pcm), coded_pages
 
 
-def build_g2sm(audio_dir: str, out_path: str) -> dict:
+def build_g2sm(audio_dir: str, out_path: str, only_cities=('wil',)) -> dict:
     t0 = time.perf_counter()
-    active_banks = BANKS
+    active_banks = tuple(only_cities)
     loaded = {stem: read_bank(audio_dir, stem) for stem in active_banks}
 
     unique_map = {}
@@ -1035,7 +1055,7 @@ def build_flash_pack(data_dir: str, out_dir: str, out_flash_path: str, city: str
     gtc_path = os.path.join(out_dir, f'{city}_pk.gtc')
     entries.append((f'out/{city}_pk.gtc', open(gtc_path, 'rb').read()))
 
-    smp_path = os.path.join(pack_dir, 'samples.g2sm')
+    smp_path = os.path.join(pack_dir, 'wil_samples.g2sm')
     with open(smp_path, 'rb') as sf:
         sh_hdr = sf.read(64)
         sh_end = struct.unpack_from('<I', sh_hdr, 32)[0]
@@ -1128,19 +1148,7 @@ def probe_fps(ffmpeg_exe: str, bik_path: str):
             num, den = (int(x) for x in rate.split('/'))
             if num > 0 and den > 0:
                 return num, den
-    return 15000, 1001
-
-
-def rgb24_to_rgb5(rgb24: np.ndarray):
-    r = np.clip(rgb24[:, :, 0].astype(np.int16) + BAYER_RB, 0, 255) >> 3
-    g = np.clip(rgb24[:, :, 1].astype(np.int16) + BAYER_G, 0, 255) >> 2
-    b = np.clip(rgb24[:, :, 2].astype(np.int16) + BAYER_RB, 0, 255) >> 3
-    return r, g, b
-
-
-def planes_to_swapped565(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> np.ndarray:
-    c = ((r.astype(np.uint16) << 11) | (g.astype(np.uint16) << 5) | b.astype(np.uint16))
-    return ((c >> 8) | (c << 8)).astype('<u2')
+    return 1873, 125
 
 
 def deflate_raw(data: bytes) -> bytes:
@@ -1148,22 +1156,114 @@ def deflate_raw(data: bytes) -> bytes:
     return c.compress(data) + c.flush()
 
 
-def _compress_band_pair(args):
-    cur_bytes, delta_bytes = args
-    if delta_bytes is None:
-        ci = deflate_raw(cur_bytes)
-        if len(ci) < BAND_BYTES:
-            return 1, 1, 0, ci
-        return 1, 1, 1, cur_bytes
-    if not any(delta_bytes):
-        return 0, 0, 0, b''
-    cd = deflate_raw(delta_bytes)
-    ci = deflate_raw(cur_bytes)
-    if len(cd) <= len(ci) and len(cd) < BAND_BYTES:
-        return 1, 0, 0, cd
-    if len(ci) < BAND_BYTES:
-        return 1, 1, 0, ci
-    return 1, 1, 1, cur_bytes
+def pred_avg64(plane: np.ndarray) -> np.ndarray:
+    out = np.empty_like(plane)
+    out[0, 0] = plane[0, 0]
+    out[0, 1:] = (plane[0, 1:] - plane[0, :-1]) & 63
+    out[1:, 0] = (plane[1:, 0] - plane[:-1, 0]) & 63
+    out[1:, 1:] = (plane[1:, 1:] - ((plane[1:, :-1] + plane[:-1, 1:]) >> 1)) & 63
+    return out
+
+
+def pack_raw18(r6: np.ndarray, g6: np.ndarray, b6: np.ndarray) -> bytes:
+    vals = np.stack([r6, g6, b6], axis=-1).ravel().astype(np.uint8).reshape(-1, 4)
+    b0 = vals[:, 0] | ((vals[:, 1] & 3) << 6)
+    b1 = (vals[:, 1] >> 2) | ((vals[:, 2] & 15) << 4)
+    b2 = (vals[:, 2] >> 4) | (vals[:, 3] << 2)
+    return np.stack([b0, b1, b2], axis=-1).astype(np.uint8).tobytes()
+
+
+def _encode_band_v2(args):
+    r6, g6, b6, co, cg, prev_band = args
+    if prev_band is not None:
+        pg, pco, pcg = prev_band
+        if np.array_equal(g6, pg) and np.array_equal(co, pco) and np.array_equal(cg, pcg):
+            return 0, 0, b''
+
+    b_intra = np.concatenate([
+        pred_avg64(g6).ravel(), pred_avg64(co).ravel(), pred_avg64(cg).ravel()
+    ]).astype(np.uint8).tobytes()
+    c_intra = deflate_raw(b_intra)
+    best_mode, best_blob = 1, c_intra
+
+    if prev_band is not None:
+        pg, pco, pcg = prev_band
+        dg = (g6 - pg) & 63
+        dco = (co - pco) & 63
+        dcg = (cg - pcg) & 63
+
+        b_td = np.concatenate([dg.ravel(), dco.ravel(), dcg.ravel()]).astype(np.uint8).tobytes()
+        c_td = deflate_raw(b_td)
+        if len(c_td) < len(best_blob):
+            best_mode, best_blob = 0, c_td
+
+        dg2 = np.empty_like(dg); dg2[:, 0] = dg[:, 0]; dg2[:, 1:] = (dg[:, 1:] - dg[:, :-1]) & 63
+        dco2 = np.empty_like(dco); dco2[:, 0] = dco[:, 0]; dco2[:, 1:] = (dco[:, 1:] - dco[:, :-1]) & 63
+        dcg2 = np.empty_like(dcg); dcg2[:, 0] = dcg[:, 0]; dcg2[:, 1:] = (dcg[:, 1:] - dcg[:, :-1]) & 63
+        b_tds = np.concatenate([dg2.ravel(), dco2.ravel(), dcg2.ravel()]).astype(np.uint8).tobytes()
+        c_tds = deflate_raw(b_tds)
+        if len(c_tds) < len(best_blob):
+            best_mode, best_blob = 2, c_tds
+
+    if len(best_blob) >= RAW18_BYTES:
+        return 1, 3, pack_raw18(r6, g6, b6)
+    return 1, best_mode, best_blob
+
+
+def yuv420_to_ips_rgb666(Y: np.ndarray, U: np.ndarray, V: np.ndarray):
+    Y_pairs = Y.reshape(VID_H, 2, VID_SRC_W)
+    row_max = Y_pairs.max(axis=(1, 2))
+    uv_dev = np.maximum(np.abs(U.astype(np.int16) - 128).max(axis=1), np.abs(V.astype(np.int16) - 128).max(axis=1))
+    is_matte = (row_max <= 24) & (uv_dev <= 6)
+    top_m = 0
+    while top_m < 32 and is_matte[top_m]:
+        top_m += 1
+    bot_m = 0
+    while bot_m < 32 and is_matte[VID_H - 1 - bot_m]:
+        bot_m += 1
+    if top_m > 1:
+        top_m -= 1
+    if bot_m > 1:
+        bot_m -= 1
+
+    Uf = (U.astype(np.float32) - 128.0) * (255.0 / 224.0)
+    Vf = (V.astype(np.float32) - 128.0) * (255.0 / 224.0)
+    Up = np.pad(Uf, ((0, 0), (1, 1)), mode='edge')
+    Vp = np.pad(Vf, ((0, 0), (1, 1)), mode='edge')
+    U640 = np.empty((VID_H, VID_SRC_W), dtype=np.float32)
+    V640 = np.empty((VID_H, VID_SRC_W), dtype=np.float32)
+    U640[:, 0::2] = 0.75 * Up[:, 1:-1] + 0.25 * Up[:, :-2]
+    U640[:, 1::2] = 0.75 * Up[:, 1:-1] + 0.25 * Up[:, 2:]
+    V640[:, 0::2] = 0.75 * Vp[:, 1:-1] + 0.25 * Vp[:, :-2]
+    V640[:, 1::2] = 0.75 * Vp[:, 1:-1] + 0.25 * Vp[:, 2:]
+
+    Yf = (Y.astype(np.float32) - 16.0) * (255.0 / 219.0)
+    U480 = np.repeat(U640, 2, axis=0)
+    V480 = np.repeat(V640, 2, axis=0)
+
+    R8 = np.clip(Yf + 1.402 * V480 + 0.5, 0, 255).astype(np.uint8)
+    G8 = np.clip(Yf - 0.344136 * U480 - 0.714136 * V480 + 0.5, 0, 255).astype(np.uint8)
+    B8 = np.clip(Yf + 1.772 * U480 + 0.5, 0, 255).astype(np.uint8)
+
+    RL = SRGB_TO_LIN[R8].reshape(VID_H, 2, VID_SRC_W).mean(axis=1)
+    GL = SRGB_TO_LIN[G8].reshape(VID_H, 2, VID_SRC_W).mean(axis=1)
+    BL = SRGB_TO_LIN[B8].reshape(VID_H, 2, VID_SRC_W).mean(axis=1)
+
+    RL_pad = np.pad(RL, ((0, 0), (1, 0)), mode='edge')
+    BL_pad = np.pad(BL, ((0, 0), (0, 1)), mode='edge')
+    r_idx = np.clip(((2.0 * RL_pad[:, 0:VID_SRC_W:2] + 3.0 * RL[:, 0:VID_SRC_W:2] + RL[:, 1:VID_SRC_W:2]) * (4096.0 / 6.0) + 0.5).astype(np.int32), 0, 4096)
+    g_idx = np.clip(((GL[:, 0:VID_SRC_W:2] + GL[:, 1:VID_SRC_W:2]) * (4096.0 / 2.0) + 0.5).astype(np.int32), 0, 4096)
+    b_idx = np.clip(((BL[:, 0:VID_SRC_W:2] + 3.0 * BL[:, 1:VID_SRC_W:2] + 2.0 * BL_pad[:, 2:VID_SRC_W + 2:2]) * (4096.0 / 6.0) + 0.5).astype(np.int32), 0, 4096)
+
+    r6 = np.clip(np.floor(LIN_TO_SRGB63[r_idx] + DITHER_63), 0, 63).astype(np.int16)
+    g6 = np.clip(np.floor(LIN_TO_SRGB63[g_idx] + DITHER_63), 0, 63).astype(np.int16)
+    b6 = np.clip(np.floor(LIN_TO_SRGB63[b_idx] + DITHER_63), 0, 63).astype(np.int16)
+
+    if top_m > 0:
+        r6[:top_m] = 0; g6[:top_m] = 0; b6[:top_m] = 0
+    if bot_m > 0:
+        r6[VID_H - bot_m:] = 0; g6[VID_H - bot_m:] = 0; b6[VID_H - bot_m:] = 0
+    return r6, g6, b6
 
 
 def convert_intro(bik_path: str, out_path: str, ffmpeg_exe: str = None) -> dict:
@@ -1180,56 +1280,71 @@ def convert_intro(bik_path: str, out_path: str, ffmpeg_exe: str = None) -> dict:
 
     vid_cmd = [
         ff, '-v', 'error', '-i', bik_path,
-        '-an', '-vf', f'scale={VID_W}:{VID_H}:flags=bicubic',
-        '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'
+        '-an', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'
     ]
-    proc = subprocess.Popen(vid_cmd, stdout=subprocess.PIPE, bufsize=VID_W * VID_H * 3 * 4)
+    y_bytes = VID_SRC_W * VID_SRC_H
+    uv_bytes = VID_W * VID_H
+    frame_yuv_bytes = y_bytes + 2 * uv_bytes
+    proc = subprocess.Popen(vid_cmd, stdout=subprocess.PIPE, bufsize=frame_yuv_bytes * 4)
 
-    frame_rgb_bytes = VID_W * VID_H * 3
-    prev_r = prev_g = prev_b = None
-    prev_sw = None
+    prev_Y = prev_U = prev_V = None
+    prev_bands = None
     encoded_frames = []
 
     pool = ThreadPoolExecutor(max_workers=min(os.cpu_count() or 4, 15))
     try:
         f_idx = 0
         while True:
-            buf = proc.stdout.read(frame_rgb_bytes)
-            if len(buf) < frame_rgb_bytes:
+            buf = proc.stdout.read(frame_yuv_bytes)
+            if len(buf) < frame_yuv_bytes:
                 break
-            rgb = np.frombuffer(buf, dtype=np.uint8).reshape(VID_H, VID_W, 3)
-            r, g, b = rgb24_to_rgb5(rgb)
+            raw = np.frombuffer(buf, dtype=np.uint8)
+            Y_raw = raw[:y_bytes].reshape(VID_SRC_H, VID_SRC_W)
+            U_raw = raw[y_bytes:y_bytes + uv_bytes].reshape(VID_H, VID_W)
+            V_raw = raw[y_bytes + uv_bytes:].reshape(VID_H, VID_W)
 
-            if prev_r is not None:
-                still = (np.abs(r - prev_r) <= 1) & (np.abs(g - prev_g) <= 1) & (np.abs(b - prev_b) <= 1)
-                r = np.where(still, prev_r, r)
-                g = np.where(still, prev_g, g)
-                b = np.where(still, prev_b, b)
+            if prev_Y is not None:
+                dy = Y_raw.astype(np.int16) - prev_Y.astype(np.int16)
+                blk_mean = np.abs(dy.reshape(VID_SRC_H // 8, 8, VID_SRC_W // 8, 8).mean(axis=(1, 3)))
+                fade_y = np.repeat(np.repeat(blk_mean > 0.6, 8, axis=0), 8, axis=1)
+                still_y = (np.abs(dy) <= 2) & (~fade_y)
+                Y = np.where(still_y, prev_Y, Y_raw)
 
-            sw = planes_to_swapped565(r, g, b)
+                fade_uv = np.repeat(np.repeat(blk_mean > 0.6, 4, axis=0), 4, axis=1)
+                du = U_raw.astype(np.int16) - prev_U.astype(np.int16)
+                dv = V_raw.astype(np.int16) - prev_V.astype(np.int16)
+                U = np.where((np.abs(du) <= 1) & (~fade_uv), prev_U, U_raw)
+                V = np.where((np.abs(dv) <= 1) & (~fade_uv), prev_V, V_raw)
+            else:
+                Y, U, V = Y_raw, U_raw, V_raw
+            prev_Y, prev_U, prev_V = Y, U, V
+
+            r6, g6, b6 = yuv420_to_ips_rgb666(Y, U, V)
+            co = (r6 - g6) & 63
+            cg = (b6 - g6) & 63
+
             band_tasks = []
+            cur_bands = []
             for bi in range(NBANDS):
                 y0, y1 = bi * BAND_H, (bi + 1) * BAND_H
-                cur_b = sw[y0:y1].tobytes()
-                if prev_sw is None:
-                    band_tasks.append((cur_b, None))
-                else:
-                    delta_b = (sw[y0:y1] ^ prev_sw[y0:y1]).tobytes()
-                    band_tasks.append((cur_b, delta_b))
+                gb, cob, cgb = g6[y0:y1], co[y0:y1], cg[y0:y1]
+                cur_bands.append((gb, cob, cgb))
+                pb = None if prev_bands is None else prev_bands[bi]
+                band_tasks.append((r6[y0:y1], gb, b6[y0:y1], cob, cgb, pb))
 
-            band_res = list(pool.map(_compress_band_pair, band_tasks))
+            band_res = list(pool.map(_encode_band_v2, band_tasks))
             present_mask = 0
-            intra_mask = 0
-            raw_mask = 0
+            mode_lo = 0
+            mode_hi = 0
             band_lens = []
             v_parts = []
-            for bi, (pres, intra, rawf, payload) in enumerate(band_res):
+            for bi, (pres, mode, payload) in enumerate(band_res):
                 if pres:
                     present_mask |= (1 << bi)
-                if intra:
-                    intra_mask |= (1 << bi)
-                if rawf:
-                    raw_mask |= (1 << bi)
+                    if mode & 1:
+                        mode_lo |= (1 << bi)
+                    if mode & 2:
+                        mode_hi |= (1 << bi)
                 band_lens.append(len(payload))
                 if payload:
                     v_parts.append(payload)
@@ -1244,10 +1359,10 @@ def convert_intro(bik_path: str, out_path: str, ffmpeg_exe: str = None) -> dict:
                 aud_slice = aud_slice + b'\x00' * (aud_samples * 4 - len(aud_slice))
 
             encoded_frames.append((
-                aud_samples, present_mask, intra_mask, raw_mask,
+                aud_samples, present_mask, mode_lo, mode_hi,
                 band_lens, aud_slice, b''.join(v_parts)
             ))
-            prev_r, prev_g, prev_b, prev_sw = r, g, b, sw
+            prev_bands = cur_bands
             f_idx += 1
     finally:
         pool.shutdown(wait=True)
@@ -1258,7 +1373,7 @@ def convert_intro(bik_path: str, out_path: str, ffmpeg_exe: str = None) -> dict:
         raise RuntimeError(f"No video frames decoded from {bik_path}")
 
     rec_sizes = []
-    for aud_samples, _pm, _im, _rm, _bl, aud_blob, vid_blob in encoded_frames:
+    for aud_samples, _pm, _ml, _mh, _bl, aud_blob, vid_blob in encoded_frames:
         raw_len = 48 + len(aud_blob) + len(vid_blob) + 4
         rec_sizes.append((raw_len + SECTOR - 1) & ~(SECTOR - 1))
 
@@ -1269,16 +1384,16 @@ def convert_intro(bik_path: str, out_path: str, ffmpeg_exe: str = None) -> dict:
     with open(out_path, 'wb') as out:
         hdr = struct.pack(
             '<4sHHHHIIIIII',
-            b'G2MV', 1, VID_W, VID_H, NBANDS,
+            b'G2MV', G2MV_VERSION, VID_W, VID_H, NBANDS,
             len(encoded_frames), fps_num, fps_den, AUDIO_RATE,
             max_rec, rec_sizes[0]
         )
         out.write(hdr + b'\x00' * (SECTOR - len(hdr)))
 
-        for idx, (aud_samples, pm, im, rm, blens, aud_blob, vid_blob) in enumerate(encoded_frames):
+        for idx, (aud_samples, pm, ml, mh, blens, aud_blob, vid_blob) in enumerate(encoded_frames):
             cur_sz = rec_sizes[idx]
             nxt_sz = rec_sizes[idx + 1] if idx + 1 < len(encoded_frames) else 0
-            fhdr = struct.pack('<IHHHH15HHI', cur_sz, aud_samples, pm, im, rm, *blens, 0, nxt_sz)
+            fhdr = struct.pack('<IHHHH15HHI', cur_sz, aud_samples, pm, ml, mh, *blens, 0, nxt_sz)
             assert len(fhdr) == 48
             written = 48 + len(aud_blob) + len(vid_blob)
             pad = cur_sz - written
@@ -1686,6 +1801,16 @@ def build_firmware_uf2(cache_dir: str, tc_arg: str = None, re_arg: str = None) -
         libeng_path = os.path.join(rt, 'libeng.a')
         subprocess.run([ar_exe, 'rcs', libeng_path] + [u[1] for u in units], cwd=eobj_dir, check=True)
 
+        libs_after_eng = list(manifest.get('libs_after_eng', []))
+        if any(x in ('libpcalc_gcc_flash.a', 'libpcalc_m_flash.a') for x in libs_after_eng):
+            arch_flags = ['-mcpu=cortex-m33', '-mthumb', '-mfloat-abi=softfp', '-mfpu=fpv5-sp-d16']
+            if 'libpcalc_gcc_flash.a' in libs_after_eng:
+                lgcc = subprocess.check_output([gxx] + arch_flags + ['-print-libgcc-file-name'], text=True).strip()
+                shutil.copyfile(lgcc, os.path.join(rt, 'libpcalc_gcc_flash.a'))
+            if 'libpcalc_m_flash.a' in libs_after_eng:
+                lm = subprocess.check_output([gxx] + arch_flags + ['-print-file-name=libm.a'], text=True).strip()
+                shutil.copyfile(lm, os.path.join(rt, 'libpcalc_m_flash.a'))
+
         link_flags = [f.replace('{LD_DIR}', 'ld') for f in manifest['link_flags_pre']]
         link_cmd = (
             [gxx, '-Wl,-Map=gta2.elf.map']
@@ -1694,6 +1819,7 @@ def build_firmware_uf2(cache_dir: str, tc_arg: str = None, re_arg: str = None) -
             + ['-o', 'gta2.elf']
             + manifest['objs_after_out']
             + ['-Wl,--whole-archive', 'libeng.a', '-Wl,--no-whole-archive']
+            + libs_after_eng
         )
         lres = subprocess.run(link_cmd, cwd=rt, capture_output=True, text=True)
         if lres.returncode != 0:
@@ -1767,11 +1893,11 @@ def main():
     n_wil = p_wil.write(os.path.join(pack_dir, 'wil.gtp'))
     print(f"      wil.gtp   : {n_wil:,} B")
 
-    print("[5/7] Encoding lossless sound effects pack (samples.g2sm)...")
+    print("[5/7] Encoding lossless sound effects pack (wil_samples.g2sm)...")
     audio_dir = find_ci(data_dir, 'audio')
-    smp_stats = build_g2sm(audio_dir, os.path.join(pack_dir, 'samples.g2sm'))
+    smp_stats = build_g2sm(audio_dir, os.path.join(pack_dir, 'wil_samples.g2sm'))
     print(
-        f"      samples.g2sm: {smp_stats['bytes']:,} B "
+        f"      wil_samples.g2sm: {smp_stats['bytes']:,} B "
         f"({smp_stats['samples']} samples, {smp_stats['pages']} pages, {smp_stats['seconds']:.1f} s)"
     )
 
@@ -1789,7 +1915,7 @@ def main():
     elif not bik_path:
         print("[7/7] data/Movie/intro.bik not found in source install; skipping intro video.")
     else:
-        print("[7/7] Converting data/Movie/intro.bik -> intro.g2mv (320x240 RGB565 + 22 kHz stereo)...")
+        print("[7/7] Converting data/Movie/intro.bik -> intro.g2mv (320x240 18-bit IPS subpixel + 44.1 kHz stereo)...")
         mv_stats = convert_intro(bik_path, os.path.join(out_dir, 'intro.g2mv'), ffmpeg_exe=args.ffmpeg)
         print(
             f"      intro.g2mv: {mv_stats['bytes']:,} B "
